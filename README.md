@@ -27,18 +27,17 @@ Instead of modifying applications, we introduce a proxy layer using [Ghostunnel]
 ### Architecture Overview
 
 ```
-┌─────────────────┐      HTTP       ┌──────────────┐      mTLS      ┌─────────────┐
-│  Chef Client    │ ──────────────> │  Ghostunnel  │ ─────────────> │   Backend   │
-│  localhost:32392│                  │  localhost:  │                 │   Server    │
-└─────────────────┘                  │     9999     │                 │    :8443    │
-                                     └──────────────┘                 └─────────────┘
+┌─────────────────┐      HTTP      ┌─────────────────┐      mTLS      ┌─────────────────┐
+│   Chef Client   │ ─────────────> │   Ghostunnel    │ ─────────────> │     Backend     │
+│                 │                │ localhost:9999  │                │  Server :8443   │
+└─────────────────┘                └─────────────────┘                └─────────────────┘
                                             │
                                             │ Reads
                                             ▼
-                                    ┌──────────────┐
-                                    │ Certificate  │
-                                    │    Store     │
-                                    └──────────────┘
+                                   ┌─────────────────┐
+                                   │   Certificate   │
+                                   │      Store      │
+                                   └─────────────────┘
 ```
 
 ### Key Components
@@ -55,7 +54,9 @@ Instead of modifying applications, we introduce a proxy layer using [Ghostunnel]
 - Jamf Pro for macOS management
 - Microsoft Intune for Windows management
 - Certificate Authority (CA) infrastructure
-- Ghostunnel binaries for both platforms
+- Ghostunnel binaries for both platforms, version 1.11.0 or later. Run `ghostunnel --version` and look for `keychain: true`, which means the binary can read certificates from the macOS keychain or the Windows certificate store
+
+The examples use `--keychain-issuer "Company Device CA"` to pick the certificate. Replace that with the Common Name of the CA that issues your device certificates. The same setting then works on every machine, and if there are several matches, Ghostunnel uses the one that expires last.
 
 ### macOS Implementation (Jamf)
 
@@ -74,9 +75,11 @@ DAEMON_DIR="/Library/LaunchDaemons"
 # Create package structure
 mkdir -p ghostunnel-pkg/usr/local/bin
 mkdir -p ghostunnel-pkg/Library/LaunchDaemons
+mkdir -p ghostunnel-pkg/private/etc/ghostunnel
 
-# Copy binary
+# Copy binary and the CA certificate that signed the backend's certificate
 cp ghostunnel ghostunnel-pkg/usr/local/bin/
+cp ca.crt ghostunnel-pkg/private/etc/ghostunnel/
 
 # Create LaunchDaemon
 cat > ghostunnel-pkg/Library/LaunchDaemons/com.company.ghostunnel.plist << EOF
@@ -94,10 +97,12 @@ cat > ghostunnel-pkg/Library/LaunchDaemons/com.company.ghostunnel.plist << EOF
         <string>localhost:9999</string>
         <string>--target</string>
         <string>backend.company.com:8443</string>
-        <string>--keystore</string>
-        <string>/etc/ghostunnel/client.p12</string>
+        <string>--keychain-issuer</string>
+        <string>Company Device CA</string>
         <string>--cacert</string>
         <string>/etc/ghostunnel/ca.crt</string>
+        <string>--timed-reload</string>
+        <string>5m</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -118,9 +123,11 @@ pkgbuild --root ghostunnel-pkg \
          ghostunnel-$PACKAGE_VERSION.pkg
 ```
 
+`--timed-reload` makes Ghostunnel look for a renewed certificate every five minutes. Without it, Ghostunnel keeps using the old certificate until it is restarted or sent a `SIGHUP`.
+
 #### 2. Certificate Configuration Profile
 
-Create a Configuration Profile in Jamf to deploy certificates:
+Create a computer-level Configuration Profile in Jamf to deploy certificates. Run `uuidgen` twice to make your own values for the two `PayloadUUID` keys:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -132,52 +139,85 @@ Create a Configuration Profile in Jamf to deploy certificates:
         <dict>
             <key>PayloadType</key>
             <string>com.apple.security.scep</string>
+            <key>PayloadVersion</key>
+            <integer>1</integer>
+            <key>PayloadUUID</key>
+            <string>REPLACE-WITH-UUIDGEN-1</string>
             <key>PayloadDisplayName</key>
             <string>Device Certificate</string>
             <key>PayloadIdentifier</key>
-            <string>com.company.devicecert</string>
+            <string>com.company.devicecert.scep</string>
             <key>PayloadContent</key>
             <dict>
                 <key>URL</key>
-                <string>https://scep.company.com/certsrv/mscep/</string>
+                <string>https://scep.company.com/certsrv/mscep/mscep.dll</string>
                 <key>Subject</key>
                 <array>
                     <array>
-                        <string>CN</string>
-                        <string>$SERIALNUMBER</string>
+                        <array>
+                            <string>CN</string>
+                            <string>$SERIALNUMBER</string>
+                        </array>
                     </array>
                 </array>
-                <key>KeySize</key>
+                <key>Keysize</key>
                 <integer>2048</integer>
-                <key>KeyUsage</key>
+                <key>Key Type</key>
+                <string>RSA</string>
+                <key>Key Usage</key>
                 <integer>5</integer>
+                <!-- Ghostunnel isn't an Apple tool, so it needs this to use the key -->
+                <key>AllowAllAppsAccess</key>
+                <true/>
+                <key>KeyIsExtractable</key>
+                <false/>
             </dict>
         </dict>
     </array>
+    <key>PayloadType</key>
+    <string>Configuration</string>
+    <key>PayloadVersion</key>
+    <integer>1</integer>
+    <key>PayloadIdentifier</key>
+    <string>com.company.devicecert</string>
+    <key>PayloadUUID</key>
+    <string>REPLACE-WITH-UUIDGEN-2</string>
+    <key>PayloadDisplayName</key>
+    <string>Device Certificate</string>
+    <key>PayloadScope</key>
+    <string>System</string>
 </dict>
 </plist>
 ```
+
+Two settings to make in the profile's SCEP payload once it's in Jamf Pro:
+
+- **Challenge Type**: the URL above is a Microsoft SCEP server (NDES), which asks for a challenge password by default. Choose **Dynamic-Microsoft CA** and enter the server's admin address (`https://scep.company.com/certsrv/mscep_admin/`) and login, so each Mac gets its own password.
+- **Redistribute Profile**: SCEP certificates don't renew themselves on a Mac. Set this to a number of days before the certificate expires, such as 30. Without it, the proxy stops working when the first certificate expires.
 
 #### 3. Jamf Policy Setup
 
 Create a policy that:
 - Deploys the Ghostunnel package
-- Ensures the Configuration Profile is applied
+- Is scoped to a smart group of Macs that already have the Configuration Profile. A policy can't install the profile, so give the profile its own scope
 - Runs at enrollment and check-in
+- Starts the service with `launchctl bootstrap system /Library/LaunchDaemons/com.company.ghostunnel.plist`. The package only copies the files, so without this it starts at the next reboot
+
+Add an Extension Attribute to monitor the service:
 
 ```bash
-# Extension Attribute to monitor service
 #!/bin/bash
+# launchctl list prints three columns: PID, last exit status, label.
+# The PID is "-" when the job is loaded but not running.
 
-if launchctl list | grep -q "com.company.ghostunnel"; then
-    status=$(launchctl list | grep "com.company.ghostunnel" | awk '{print $1}')
-    if [ "$status" = "-" ]; then
-        echo "<result>Running</result>"
-    else
-        echo "<result>Stopped (Exit: $status)</result>"
-    fi
-else
+read -r pid status _ < <(launchctl list | awk '$3 == "com.company.ghostunnel"')
+
+if [ -z "$pid" ]; then
     echo "<result>Not Loaded</result>"
+elif [ "$pid" = "-" ]; then
+    echo "<result>Stopped (Exit: $status)</result>"
+else
+    echo "<result>Running</result>"
 fi
 ```
 
@@ -198,44 +238,34 @@ param(
 # Create installation directory
 New-Item -ItemType Directory -Path $InstallPath -Force | Out-Null
 
-# Copy binary (assume it's staged in Intune package)
+# Copy binary and CA certificate (assume they're staged in Intune package)
 Copy-Item -Path ".\ghostunnel.exe" -Destination $InstallPath -Force
+Copy-Item -Path ".\ca.crt" -Destination $InstallPath -Force
 
-# Create configuration file
-$config = @"
-{
-    "listen": "localhost:9999",
-    "target": "backend.company.com:8443",
-    "keystore": "cert://LocalMachine/My",
-    "keystoreSubject": "CN=*",
-    "cacert": "cert://LocalMachine/Root/CompanyCA"
-}
-"@
+# Install and start the Windows service. Everything after "--" is the proxy's
+# own settings: Ghostunnel takes flags, not a configuration file.
+& "$InstallPath\ghostunnel.exe" service install --service-name $ServiceName -- client `
+    --listen localhost:9999 `
+    --target backend.company.com:8443 `
+    --keychain-issuer "Company Device CA" `
+    --cacert "$InstallPath\ca.crt" `
+    --timed-reload 5m `
+    --eventlog
 
-$config | Out-File -FilePath "$InstallPath\config.json" -Encoding UTF8
+# If the service can't start, Ghostunnel removes it again. Tell Intune the install failed
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# Install as Windows Service using NSSM
-$nssmPath = ".\nssm.exe"
-& $nssmPath install $ServiceName "$InstallPath\ghostunnel.exe" `
-    "client" `
-    "--config=$InstallPath\config.json"
-
-# Configure service
-& $nssmPath set $ServiceName AppStdout "$InstallPath\logs\service.log"
-& $nssmPath set $ServiceName AppStderr "$InstallPath\logs\error.log"
-& $nssmPath set $ServiceName AppRotateFiles 1
-& $nssmPath set $ServiceName AppRotateBytes 10485760
-
-# Start service
-Start-Service -Name $ServiceName
-
-# Set recovery options
+# Set recovery options. "failureflag" applies them when Ghostunnel stops with
+# an error, not only when it crashes
 sc.exe failure $ServiceName reset= 86400 actions= restart/60000/restart/60000/restart/60000
+sc.exe failureflag $ServiceName 1
 ```
+
+The service runs as Local System, which can read certificates in the computer's own store. The certificate from step 2 has to be on the device before this script runs, or the install fails.
 
 #### 2. Certificate Deployment via Intune
 
-Configure SCEP certificate profile in Intune:
+Configure a SCEP certificate profile in Intune with the certificate type set to **Device**. For **Root Certificate**, first create a trusted certificate profile with your root CA and assign it to the same devices. These are the other main settings to enter; Intune doesn't import this as a file:
 
 ```json
 {
@@ -243,12 +273,13 @@ Configure SCEP certificate profile in Intune:
   "subject": "CN={{DeviceName}}",
   "keySize": 2048,
   "keyUsage": ["DigitalSignature", "KeyEncipherment"],
+  "extendedKeyUsage": ["Client Authentication (1.3.6.1.5.5.7.3.2)"],
   "certificateValidityPeriod": {
     "value": 1,
     "unit": "Years"
   },
   "renewalThresholdPercentage": 20,
-  "scepServerUrls": ["https://scep.company.com/certsrv/mscep/"]
+  "scepServerUrls": ["https://scep.company.com/certsrv/mscep/mscep.dll"]
 }
 ```
 
@@ -263,7 +294,7 @@ try {
     if ($service.Status -eq "Running") {
         # Check certificate validity
         $certs = Get-ChildItem Cert:\LocalMachine\My | 
-                 Where-Object { $_.Subject -match $env:COMPUTERNAME }
+                 Where-Object { $_.Issuer -match "CN=Company Device CA" }
         
         $validCert = $certs | Where-Object { 
             $_.NotAfter -gt (Get-Date).AddDays(7) -and 
@@ -291,8 +322,8 @@ try {
 
 Update your applications to use the local proxy:
 
-```yaml
-# chef-client.rb
+```ruby
+# /etc/chef/client.rb
 chef_server_url "http://localhost:9999"
 node_name "device-name"
 client_key "/etc/chef/client.pem"
@@ -300,6 +331,8 @@ client_key "/etc/chef/client.pem"
 # The connection is now proxied through Ghostunnel
 # which handles mTLS to the actual Chef server
 ```
+
+The backend sees `localhost:9999` as the host name. If it sends back full links or redirects to its own address, the application will follow them without the proxy, so test for that.
 
 ## Multi-Service Support
 
@@ -310,54 +343,57 @@ For multiple backend services, run separate Ghostunnel instances:
 ghostunnel client \
   --listen localhost:9999 \
   --target chef.company.com:8443 \
-  --keystore /etc/certs/device.p12
+  --keychain-issuer "Company Device CA"
 
 # Service 2: Software Updates  
 ghostunnel client \
   --listen localhost:9998 \
   --target updates.company.com:8443 \
-  --keystore /etc/certs/device.p12
+  --keychain-issuer "Company Device CA"
 
 # Service 3: Configuration
 ghostunnel client \
   --listen localhost:9997 \
   --target config.company.com:8443 \
-  --keystore /etc/certs/device.p12
+  --keychain-issuer "Company Device CA"
 ```
+
+These leave out `--cacert`, so they trust any CA the operating system trusts. Add it to accept only your own.
 
 ## Monitoring and Observability
 
 ### Centralized Logging
 
-Configure Ghostunnel to send logs to your SIEM:
+Ghostunnel writes plain-text logs to standard output, and has no setting for sending them to a remote server. Point the log agent you already use at the right place on each platform:
 
-```yaml
-# ghostunnel-config.yaml
-logging:
-  level: info
-  format: json
-  output: syslog
-  syslog:
-    address: "siem.company.com:514"
-    facility: local0
-    tag: ghostunnel
-```
+- **macOS**: `/var/log/ghostunnel.out`, set by `StandardOutPath` in the LaunchDaemon.
+- **Windows**: the Application event log, set by `--eventlog`. The source is the service name, `GhostunnelProxy`.
 
 ### Metrics Collection
 
-Ghostunnel exposes Prometheus metrics:
+Ghostunnel exposes Prometheus metrics on its status port:
 
 ```bash
 ghostunnel client \
   --listen localhost:9999 \
-  --target backend:8443 \
-  --metrics-listen localhost:9090 \
-  --keystore /etc/certs/device.p12
+  --target backend.company.com:8443 \
+  --keychain-issuer "Company Device CA" \
+  --status http://localhost:9090
+
+curl http://localhost:9090/_metrics/prometheus
 ```
+
+Without the `http://`, the status port uses HTTPS with the device certificate, which usually won't match the name `localhost`.
 
 ### Health Checks
 
-Implement health check endpoints:
+The status port has a health check too. It makes a real TLS connection to the backend, and returns 200 if that works or 503 if it doesn't:
+
+```bash
+curl http://localhost:9090/_status
+```
+
+It can still return 200 when the backend rejects the device's certificate, because with TLS 1.3 that happens just after the connection is made. To catch that, and to check the application behind the tunnel, implement a small endpoint of your own. This one is for macOS, since it uses `pgrep`:
 
 ```go
 // health-check-server.go
@@ -380,9 +416,15 @@ func healthCheck(w http.ResponseWriter, r *http.Request) {
     
     // Test backend connectivity
     resp, err := http.Get("http://localhost:9999/health")
-    if err != nil || resp.StatusCode != 200 {
+    if err != nil {
         w.WriteHeader(http.StatusServiceUnavailable)
         fmt.Fprintf(w, "Backend unreachable")
+        return
+    }
+    defer resp.Body.Close()
+    if resp.StatusCode != http.StatusOK {
+        w.WriteHeader(http.StatusServiceUnavailable)
+        fmt.Fprintf(w, "Backend unhealthy")
         return
     }
     
@@ -392,66 +434,57 @@ func healthCheck(w http.ResponseWriter, r *http.Request) {
 
 func main() {
     http.HandleFunc("/health", healthCheck)
-    http.ListenAndServe(":8080", nil)
+    http.ListenAndServe("localhost:8080", nil)
 }
 ```
 
 ## Security Considerations
 
-### Certificate Pinning
+### Checking the Backend's Identity
 
-Pin the backend server certificate for additional security:
+Ghostunnel always checks that the backend's certificate comes from a trusted CA and matches the host name in `--target`. To narrow that down, trust only your own CA and require a specific name:
 
 ```bash
 ghostunnel client \
   --listen localhost:9999 \
-  --target backend:8443 \
-  --keystore device.p12 \
+  --target backend.company.com:8443 \
+  --keychain-issuer "Company Device CA" \
   --cacert ca.crt \
   --verify-cn backend.company.com
 ```
 
+This checks the name, so the backend can renew its certificate freely. It isn't certificate pinning. For a backend whose certificate no CA vouches for, `--verify-spki-pin` (1.11.1 or later) pins the key itself, but it replaces the CA, host name and expiry checks, and has to change whenever the backend's key does.
+
 ### Access Control
 
-Restrict Ghostunnel to localhost only:
+No firewall rule is needed to keep other machines out. In client mode, Ghostunnel refuses to listen on anything but the local machine unless you add `--unsafe-listen`:
 
-```bash
-# macOS
-pfctl -e
-echo "block in proto tcp to port 9999" | pfctl -f -
-
-# Windows
-netsh advfirewall firewall add rule \
-  name="Block Ghostunnel External" \
-  dir=in \
-  action=block \
-  protocol=TCP \
-  localport=9999 \
-  remoteip=!127.0.0.1
 ```
+$ ghostunnel client --listen 0.0.0.0:9999 ...
+error: --listen must be unix:PATH, localhost:PORT, systemd:NAME or launchd:NAME (unless --unsafe-listen is set)
+```
+
+Listening on localhost doesn't control who uses the proxy on the device itself, though. Any program on the machine can connect to port 9999 and will reach the backend with the device's identity. The certificate proves which device is calling, not which application or person.
+
+On macOS, if the application can connect to a Unix socket, have `launchd` create one that only the application's user can open. Under `Sockets` in the LaunchDaemon, add an entry with `SockPathName`, `SockPathOwner` (the user's numeric ID) and `SockPathMode` (`384`, which is `0600`). Then use `--listen launchd:NAME`, where `NAME` is that entry's key. A plain `--listen unix:PATH` won't do, because the socket would belong to root.
 
 ### Audit Logging
 
-Enable comprehensive audit logging:
+Ghostunnel logs every connection by default, including failures. There is nothing to turn on:
 
-```json
-{
-  "audit": {
-    "enabled": true,
-    "log_successful_connections": true,
-    "log_failed_connections": true,
-    "include_client_cert": true,
-    "include_request_headers": false
-  }
-}
 ```
+[11650] 2026/12/23 04:35:25.599551 opening pipe: tcp:127.0.0.1:51678 [no tls] <-> tcp:10.0.0.5:8443 [CN=backend.company.com]
+[11650] 2026/12/23 04:35:25.645689 closed pipe: tcp:127.0.0.1:51678 [no tls] <-> tcp:10.0.0.5:8443 [CN=backend.company.com] [forwarded 78 bytes, returned 129 bytes, open 46ms]
+```
+
+These lines show when a connection was made and how much data it carried. They don't show which application made it or what it asked for, because Ghostunnel passes bytes through without reading them. To record which device made each request, log the client certificate's subject on the backend. Avoid `--quiet conns`, which turns these lines off.
 
 ## Benefits of This Architecture
 
 1. **Zero Code Changes**: Legacy applications work without modification
 2. **Centralized Certificate Management**: MDM platforms handle all certificate lifecycle
 3. **Platform Agnostic**: Same architecture works on macOS and Windows
-4. **Strong Authentication**: Every connection is mutually authenticated
+4. **Strong Authentication**: Every connection to the backend is mutually authenticated, as long as the backend requires a client certificate
 5. **Compliance Ready**: Easy to audit and monitor all connections
 6. **Scalable**: Add new services by spinning up additional proxy instances
 
@@ -462,7 +495,7 @@ Enable comprehensive audit logging:
 #### Certificate Not Found
 ```bash
 # macOS
-security find-certificate -a | grep "Subject:"
+security find-identity /Library/Keychains/System.keychain
 
 # Windows
 certutil -store My
@@ -471,20 +504,22 @@ certutil -store My
 #### Connection Refused
 ```bash
 # Check if Ghostunnel is listening
-netstat -an | grep 9999
+netstat -an | grep 9999      # macOS
+netstat -an | findstr 9999   # Windows
 
 # Check logs
-# macOS: /var/log/ghostunnel.err
-# Windows: C:\Program Files\Ghostunnel\logs\error.log
+# macOS: /var/log/ghostunnel.out, or ghostunnel.err if it won't start
+# Windows (PowerShell):
+Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='GhostunnelProxy'} -MaxEvents 20
 ```
 
 #### Certificate Validation Failures
 ```bash
 # Test certificate chain
-openssl s_client -connect backend:8443 -showcerts
+openssl s_client -connect backend.company.com:8443 -showcerts -CAfile /etc/ghostunnel/ca.crt
 
-# Verify client certificate
-openssl x509 -in client.pem -text -noout
+# Verify client certificate (macOS; replace SERIALNUMBER with the Mac's serial number)
+security find-certificate -c "SERIALNUMBER" -p /Library/Keychains/System.keychain | openssl x509 -text -noout
 ```
 
 ## Conclusion
